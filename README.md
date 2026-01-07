@@ -98,7 +98,6 @@ By default, logs are written to `mcp_speech_to_text.log` in the repo root.
 Environment variables:
 - `MCP_LOG_FILE`: Override the log file path.
 - `MCP_LOG_LEVEL`: Logging level (default `INFO`).
-- `MCP_LOG_STDERR`: Set to `1` to also log to stderr.
 
 ## Microphone Input
 The server uses the system default microphone input. Set your preferred input device in macOS System Settings (or your OS equivalent).
