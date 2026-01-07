@@ -71,7 +71,7 @@ In all cases with the IDE tools, I had to kickstat the chat with an initial mess
 * Windsurf uses Content-Length framed JSON-RPC over stdio, so the server includes a mixed stdio transport that accepts both Content-Length framing and newline-delimited JSON.
 Content-Length framing (LSP-style) sends headers like `Content-Length: N` followed by a blank line and exactly `N` bytes of JSON. This lets clients stream messages without relying on newlines in the payload. Some MCP clients instead send one JSON object per line. The mixed transport auto-detects the incoming format and replies in the same framing.
 
-* It can be very picky about custom python paths etc. so it's best to use a shell script that launches the server with the correct environment. This is why the spec is configured to use a shell script to launch the server. It's also why we've used the shell script for other tools below (for consistency), although Cursor, Anti Gravity, and Codex had no issues using a custom Python path as the command and the py file path as the args.
+* It can be very picky about custom python paths etc. so it's best to use a shell script that launches the server with the correct environment. This is why the it is configured to use a shell script to launch the server. It's also why we've used the shell script for other tools below (for consistency), although Cursor, Anti Gravity, and Codex had no issues using a custom Python path as the command and the py file path as the args.
 
 #### Codex
 * You would need to tell the Codex CLI to actually run the tool when you need it. Also, unlike some of the other IDE tools, it can't re-run it on its own after a turn.
@@ -80,7 +80,7 @@ Content-Length framing (LSP-style) sends headers like `Content-Length: N` follow
 
 
 #### Google Antigravity
-I was pleasantly surprised with how well Antigravity was able to folloe my instructions. It was very consistent with using the tool every time it needed to wait for my inputs, across turns.
+I was pleasantly surprised with how well Antigravity was able to folloe my instructions. It was the most consistent with using the tool every time it needed to wait for my inputs, across turns.
 
 ### Voice Control Rules
 To enable voice control within Cursor, you can configure a project specific rule such as the one in .cursor/voice_control_rules.mdc. Similar rules can be created for other tools (e.g. Agents.md for Codex, Windsurf Rules)
@@ -129,3 +129,4 @@ For questions or contributions, please open an issue or pull request on GitHub.
 ## My Observations
 - I'm using a local Whisper medium model on my Mac (Apple M2 Pro/16 GB), so it was a little slow for sure
 - It was very interesting to see what the Whisper model returned when I didn't speak - most times it returned "Thanks for watching", sometimes the equivalent of that in Chinese! Once, it returned "MBC 뉴스 김수근입니다", which is Korean for ""This is MBC News, Kim Soo-geun.". I get the model hallucinating to return "Thanks for watching", as that's apparently a very frequent phrase it saw in its training set, but the other two are rather intriguing.
+
