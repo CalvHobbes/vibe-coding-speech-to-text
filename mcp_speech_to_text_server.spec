@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import copy_metadata, collect_data_files, collect_submodules
+
 block_cipher = None
 
 
@@ -8,12 +10,21 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[
-        ('mcp_tool_env/lib/python3.11/site-packages/whisper/assets', 'whisper/assets')
+        ('mcp_tool_env/lib/python3.13/site-packages/whisper/assets', 'whisper/assets'),
+        *copy_metadata('fastmcp'),
+        *collect_data_files('fakeredis'),
+        *collect_data_files('tiktoken'),
     ],
-    hiddenimports=['sounddevice._sounddevice'],
+    hiddenimports=[
+        'sounddevice._sounddevice',
+        'lupa.lua51',
+        'tiktoken_ext',
+        *collect_submodules('tiktoken_ext'),
+    ],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
+    noarchive=True,
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

@@ -7,15 +7,17 @@ import os
 import sys
 import tempfile
 import time
-import torch
-import sounddevice as sd
-import numpy as np
-import scipy.io.wavfile as wav
-import whisper
-from fastmcp import FastMCP
-import webrtcvad
+import logging
 import io
 import contextlib
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from fastmcp import FastMCP
+import mcp.types as types
+from mcp.shared.message import SessionMessage
 
 # --- Configuration ---
 MODEL_TYPE = "medium"
@@ -26,29 +28,152 @@ FRAME_DURATION = 30  # ms
 SILENCE_TIMEOUT = 3.0  # seconds of silence to consider end of speech
 MIN_AUDIO_AMPLITUDE_THRESHOLD = 0.05 # Minimum amplitude to consider audio as speech
 DEBUG_MODE = False # Set to False to disable debug logging
+LOG_FILE = os.getenv("MCP_LOG_FILE", "mcp_speech_to_text.log")
+LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO").upper()
 
-# Load the Whisper model once at startup
+def _configure_logging() -> logging.Logger:
+    logger = logging.getLogger("mcp_speech_to_text")
+    if logger.handlers:
+        return logger
+    logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = logging.FileHandler(LOG_FILE)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    if os.getenv("MCP_LOG_STDERR") == "1":
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        logger.addHandler(stream_handler)
+    return logger
+
+LOGGER = _configure_logging()
+
+# Whisper model is loaded lazily on first use
 WHISPER_MODEL = None
-try:
-    # Determine the device (GPU if available, otherwise CPU) 
-    # mps doesn't work well with whisper, so we use cpu
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    # Load the Whisper model
-    WHISPER_MODEL = whisper.load_model(MODEL_TYPE, device=device)
-except Exception as e:
-    # Print error and exit if model loading fails
-    print(f"Error loading Whisper model: {e}", file=sys.stderr)
-    sys.exit(1)
+
+def _load_whisper_model():
+    global WHISPER_MODEL
+    if WHISPER_MODEL is not None:
+        return WHISPER_MODEL
+    try:
+        import torch
+        import whisper
+        # Determine the device (GPU if available, otherwise CPU)
+        # mps doesn't work well with whisper, so we use cpu
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        LOGGER.info("Loading Whisper model '%s' on %s.", MODEL_TYPE, device)
+        WHISPER_MODEL = whisper.load_model(MODEL_TYPE, device=device)
+        LOGGER.info("Whisper model loaded.")
+        return WHISPER_MODEL
+    except Exception as e:
+        LOGGER.exception("Error loading Whisper model.")
+        print(f"Error loading Whisper model: {e}", file=sys.stderr)
+        return None
 
 # Create the FastMCP server instance for the "speech" service
 mcp = FastMCP("speech")
 
-def record_audio_vad():
+
+@asynccontextmanager
+async def _mixed_stdio_server():
+    """
+    Stdio transport that supports both newline-delimited JSON-RPC and
+    Content-Length framed JSON-RPC (LSP-style).
+    """
+    read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
+    read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
+    write_stream: MemoryObjectSendStream[SessionMessage]
+    write_stream_reader: MemoryObjectReceiveStream[SessionMessage]
+
+    read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
+    write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
+
+    use_content_length: bool | None = None
+
+    async def _stdin_readline() -> bytes:
+        return await anyio.to_thread.run_sync(sys.stdin.buffer.readline)
+
+    async def _stdin_readexact(nbytes: int) -> bytes:
+        return await anyio.to_thread.run_sync(sys.stdin.buffer.read, nbytes)
+
+    async def _stdout_write(data: bytes) -> None:
+        await anyio.to_thread.run_sync(sys.stdout.buffer.write, data)
+        await anyio.to_thread.run_sync(sys.stdout.buffer.flush)
+
+    async def stdin_reader():
+        nonlocal use_content_length
+        try:
+            async with read_stream_writer:
+                while True:
+                    line = await _stdin_readline()
+                    if not line:
+                        break
+                    if line.startswith(b"Content-Length:"):
+                        try:
+                            length = int(line.split(b":", 1)[1].strip())
+                        except ValueError:
+                            continue
+                        # Consume the remaining headers.
+                        while True:
+                            header_line = await _stdin_readline()
+                            if not header_line or header_line in (b"\r\n", b"\n"):
+                                break
+                        body = await _stdin_readexact(length)
+                        if not body:
+                            break
+                        use_content_length = True
+                        try:
+                            message = types.JSONRPCMessage.model_validate_json(body)
+                        except Exception as exc:
+                            await read_stream_writer.send(exc)
+                            continue
+                        await read_stream_writer.send(SessionMessage(message))
+                    else:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if use_content_length is None:
+                            use_content_length = False
+                        try:
+                            message = types.JSONRPCMessage.model_validate_json(line)
+                        except Exception as exc:
+                            await read_stream_writer.send(exc)
+                            continue
+                        await read_stream_writer.send(SessionMessage(message))
+        except anyio.ClosedResourceError:
+            await anyio.lowlevel.checkpoint()
+
+    async def stdout_writer():
+        nonlocal use_content_length
+        try:
+            async with write_stream_reader:
+                async for session_message in write_stream_reader:
+                    json_str = session_message.message.model_dump_json(
+                        by_alias=True, exclude_none=True
+                    )
+                    if use_content_length:
+                        body = json_str.encode("utf-8")
+                        header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
+                        await _stdout_write(header + body)
+                    else:
+                        await _stdout_write((json_str + "\n").encode("utf-8"))
+        except anyio.ClosedResourceError:
+            await anyio.lowlevel.checkpoint()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(stdin_reader)
+        tg.start_soon(stdout_writer)
+        yield read_stream, write_stream
+
+def record_audio_vad() -> Optional["np.ndarray"]:
     """
     Records audio from the default microphone using VAD to detect speech start and end.
     The recording stops after a period of silence.
     Returns a numpy array of the recorded audio.
     """
+    import numpy as np
+    import sounddevice as sd
+    import webrtcvad
     # Initialize the VAD with the configured mode
     vad = webrtcvad.Vad(VAD_MODE)
     # Calculate frame length in samples
@@ -97,8 +222,9 @@ def record_audio_vad():
             # If speech_started is False and current frame is not speech, do nothing (wait for speech).
 
     # Start the audio input stream
+    LOGGER.info("Starting microphone stream for VAD recording.")
     try:
-        with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype='float32', blocksize=frame_length, callback=callback, device=0):
+        with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype='float32', blocksize=frame_length, callback=callback):
             if DEBUG_MODE:
                 print("Listening for speech...")
             
@@ -113,8 +239,11 @@ def record_audio_vad():
                 # If speech hasn't started, and we're not accumulating silence, just keep sleeping
                 # The loop will break only when speech_started is true AND silence_counter hits the limit.
     except Exception as e:
+        LOGGER.exception("Error during audio recording.")
         print(f"Error during audio recording: {e}", file=sys.stderr)
         return np.zeros((1, CHANNELS), dtype=np.float32) # Return empty array on error
+    finally:
+        LOGGER.info("Stopped microphone stream for VAD recording.")
 
     # Concatenate all recorded audio frames if any were captured
     if audio_buffer:
@@ -126,14 +255,14 @@ def record_audio_vad():
             print("No audio recorded.")
         return None # Changed from np.zeros to None
 
-#Noticed that Cursor sometimes doens't load the tool if there are no parameters.
-@mcp.tool()
-def speech_to_text(_: str = "") -> str:
+def run_speech_to_text() -> str:
     """
     Listens to the user's speech, transcribes it using Whisper, and returns the text.
     Includes extensive debugging output if DEBUG_MODE is True.
-    `_` is a placeholder to satisfy tool schema.
     """
+    import numpy as np
+    import scipy.io.wavfile as wav
+    LOGGER.info("speech_to_text invoked.")
     output_filename = None
     transcribed_text = ""
     debug_log = ""
@@ -147,6 +276,10 @@ def speech_to_text(_: str = "") -> str:
     try:
         # Record audio using VAD
         audio_data = record_audio_vad()
+        if audio_data is None:
+            LOGGER.info("No audio captured from microphone.")
+        else:
+            LOGGER.info("Captured audio frames: %s", audio_data.shape[0])
 
         # Check if any significant audio was recorded
         if audio_data is not None and audio_data.size > 0 and np.max(np.abs(audio_data)) > MIN_AUDIO_AMPLITUDE_THRESHOLD:
@@ -155,14 +288,19 @@ def speech_to_text(_: str = "") -> str:
                 output_filename = tmpfile.name
                 # Write the audio data to the temporary WAV file
                 wav.write(output_filename, SAMPLE_RATE, audio_data)
+            LOGGER.info("Wrote temporary WAV file: %s", output_filename)
             
             # Get the loaded Whisper model
-            model = WHISPER_MODEL
+            model = _load_whisper_model()
+            if model is None:
+                return "Error: Whisper model failed to load."
             # Transcribe the audio file using Whisper
             result = model.transcribe(output_filename)
             transcribed_text = result["text"]
+            LOGGER.info("Transcription complete (%s chars).", len(transcribed_text))
         else:
             transcribed_text = "No speech detected."
+            LOGGER.info("No speech detected after VAD/threshold checks.")
 
         if DEBUG_MODE:
             # Restore original stdout and include captured debug log in the response
@@ -174,6 +312,7 @@ def speech_to_text(_: str = "") -> str:
             return transcribed_text
     except Exception as e:
         # Handle exceptions during transcription process
+        LOGGER.exception("Error during transcription.")
         if DEBUG_MODE:
             # Restore original stdout on error and include debug log
             sys.stdout = old_stdout
@@ -186,11 +325,43 @@ def speech_to_text(_: str = "") -> str:
         # Ensure the temporary audio file is removed
         if output_filename and os.path.exists(output_filename):
             os.remove(output_filename)
+            LOGGER.info("Removed temporary WAV file: %s", output_filename)
+
+#Noticed that Cursor sometimes doens't load the tool if there are no parameters.
+@mcp.tool()
+def speech_to_text(_: str = "") -> str:
+    """
+    MCP tool wrapper for speech-to-text.
+    `_` is a placeholder to satisfy tool schema.
+    """
+    return run_speech_to_text()
+
+
+async def _run_mcp_stdio():
+    from fastmcp.server.server import NotificationOptions
+    from fastmcp.server.tasks.capabilities import get_task_capabilities
+    from fastmcp.utilities.cli import log_server_banner
+    from fastmcp.utilities.logging import get_logger, temporary_log_level
+
+    LOGGER.info("Starting speech-to-text MCP server.")
+    log_server_banner(server=mcp)
+    logger = get_logger(__name__)
+
+    with temporary_log_level(None):
+        async with mcp._lifespan_manager():
+            async with _mixed_stdio_server() as (read_stream, write_stream):
+                logger.info("Starting MCP server %r with transport 'stdio'", mcp.name)
+                experimental_capabilities = get_task_capabilities()
+                await mcp._mcp_server.run(
+                    read_stream,
+                    write_stream,
+                    mcp._mcp_server.create_initialization_options(
+                        notification_options=NotificationOptions(tools_changed=True),
+                        experimental_capabilities=experimental_capabilities,
+                    ),
+                )
+
 
 if __name__ == "__main__":
-    # Check if the Whisper model was loaded successfully before running the MCP server
-    if WHISPER_MODEL is None:
-        print("Whisper model not loaded. Exiting.", file=sys.stderr)
-        sys.exit(1)
-    # Run the FastMCP server
-    mcp.run()
+    # Run the FastMCP server with stdio framing auto-detect.
+    anyio.run(_run_mcp_stdio)

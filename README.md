@@ -2,7 +2,7 @@
 
 This project provides an MCP (Model Context Protocol) server for Speech-to-Text using OpenAI Whisper, FastMCP, and Voice Activity Detection (VAD). It allows MCP clients to send speech data for real-time transcription.
 
-Once this MCP server is added to a vide coding IDE like Cursor, the user can talk to the Cursor agent instead of typing.
+Once this MCP server is added to a vibe coding IDE like Cursor, the user can talk to the Cursor agent instead of typing.
 
 ## Features
 - Real-time speech-to-text transcription using Whisper
@@ -13,7 +13,7 @@ Once this MCP server is added to a vide coding IDE like Cursor, the user can tal
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/yourusername/audiotools.git
+git clone https://github.com/CalvHobbes/vibe-coding-speech-to-text
 cd audiotools
 ```
 
@@ -40,21 +40,50 @@ Download from [FFmpeg official site](https://ffmpeg.org/download.html) and add t
 pip install .
 ```
 
-## Usage
 
-### MCP Integration
-Configure your MCP client to use the `mcp_speech_to_text_server.main` module as the server command, similar to:
+## MCP Configuration
+
+
 ```json
 {
-  "command": "path-to-python",
-  "args": ["path-to-main.py"],
-  "env": {},
-  "transport": "stdio"
+  "speech-to-text": {
+  "command": "<path to start-mcp-server.sh>",
+  "args": [],
+  "disabled": false,
+  "env": {
+    "MCP_LOG_FILE": "<path to log file if you want it to log>"
+  }
+}
 }
 ```
 
-### Cursor Voice Control Rules
-To enable voice control within Cursor, you can configure a project specific rule such as the one in [voice_control_rules.mdc](https://github.com/CalvHobbes/vibe-coding-speech-to-text/blob/dca06f42a7f20f2831ad4894acc8a7bae707359b/.cursor/rules/voice_control_rules.mdc)
+
+### Notes
+The configuration has been tested for the following tools:
+- Cursor
+- Google Antigravity
+- Windsurf
+- Codex (VS Code Extension & CLI)
+
+In all cases with the IDE tools, I had to kickstat the chat with an initial message and the agent would then start the tool to listen further.
+
+#### Windsurf
+* Windsurf uses Content-Length framed JSON-RPC over stdio, so the server includes a mixed stdio transport that accepts both Content-Length framing and newline-delimited JSON.
+Content-Length framing (LSP-style) sends headers like `Content-Length: N` followed by a blank line and exactly `N` bytes of JSON. This lets clients stream messages without relying on newlines in the payload. Some MCP clients instead send one JSON object per line. The mixed transport auto-detects the incoming format and replies in the same framing.
+
+* It can be very picky about custom python paths etc. so it's best to use a shell script that launches the server with the correct environment. This is why the spec is configured to use a shell script to launch the server. It's also why we've used the shell script for other tools below (for consistency), although Cursor, Anti Gravity, and Codex had no issues using a custom Python path as the command and the py file path as the args.
+
+#### Codex
+* You would need to tell the Codex CLI to actually run the tool when you need it. Also, unlike some of the other IDE tools, it can't re-run it on its own after a turn.
+
+* After I dropped an 'AGENTS.md' file in my workspace that had rules to use the tool, Codex in VS Code was able to understand that it needed to run the tool to receive instructions from me. It wasn't very good with re-running the tool after a turn though.
+
+
+#### Google Antigravity
+I was pleasantly surprised with how well Antigravity was able to folloe my instructions. It was very consistent with using the tool every time it needed to wait for my inputs, across turns.
+
+### Voice Control Rules
+To enable voice control within Cursor, you can configure a project specific rule such as the one in .cursor/voice_control_rules.mdc. Similar rules can be created for other tools (e.g. Agents.md for Codex, Windsurf Rules)
 
 
 ## Microphone Test Utility (`mic_test.py`)
@@ -62,6 +91,22 @@ The `mic_test.py` script is a simple utility to test your microphone setup. It r
 ```bash
 python mic_test.py
 ```
+
+## Logging
+By default, logs are written to `mcp_speech_to_text.log` in the repo root.
+
+Environment variables:
+- `MCP_LOG_FILE`: Override the log file path.
+- `MCP_LOG_LEVEL`: Logging level (default `INFO`).
+- `MCP_LOG_STDERR`: Set to `1` to also log to stderr.
+
+## Microphone Input
+The server uses the system default microphone input. Set your preferred input device in macOS System Settings (or your OS equivalent).
+
+## Troubleshooting Microphone Access
+- Ensure your terminal or IDE has microphone permission in macOS Settings → Privacy & Security → Microphone.
+- If using VS Code, run the command from the integrated terminal so it inherits VS Code’s mic permission.
+- Set macOS Mic Mode to Standard if Voice Isolation is filtering your input.
 
 ## Requirements
 - Python 3.8+

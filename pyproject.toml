@@ -18,7 +18,8 @@ dependencies = [
     "scipy",
     "openai-whisper",
     "fastmcp",
-    "webrtcvad"
+    "webrtcvad",
+    "setuptools<81"
 ]
 
 [project.scripts]

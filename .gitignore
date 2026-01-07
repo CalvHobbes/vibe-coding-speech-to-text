@@ -27,3 +27,7 @@ env/
 # Cursor files
 
 mcp_tool_env/ 
+
+# Logs
+mcp_speech_to_text.log
+*.log
