@@ -247,56 +247,93 @@ def record_audio_vad() -> Optional["np.ndarray"]:
         LOGGER.debug("No audio recorded.")
         return None # Changed from np.zeros to None
 
-def run_speech_to_text() -> str:
+def capture_audio() -> Optional[str]:
     """
-    Listens to the user's speech, transcribes it using Whisper, and returns the text.
-    Debug output is controlled by MCP_LOG_LEVEL=DEBUG.
+    Handles microphone input capture and saves it to a temporary WAV file.
+    Returns the path to the generated audio file or None if no valid audio captured.
     """
     import numpy as np
     import scipy.io.wavfile as wav
-    LOGGER.info("speech_to_text invoked.")
-    output_filename = None
-    transcribed_text = ""
 
+    LOGGER.info("capture_audio invoked.")
     try:
         # Record audio using VAD
         audio_data = record_audio_vad()
         if audio_data is None:
             LOGGER.info("No audio captured from microphone.")
-        else:
-            LOGGER.info("Captured audio frames: %s", audio_data.shape[0])
+            return None
+        
+        LOGGER.info("Captured audio frames: %s", audio_data.shape[0])
 
         # Check if any significant audio was recorded
-        if audio_data is not None and audio_data.size > 0 and np.max(np.abs(audio_data)) > MIN_AUDIO_AMPLITUDE_THRESHOLD:
+        if audio_data.size > 0 and np.max(np.abs(audio_data)) > MIN_AUDIO_AMPLITUDE_THRESHOLD:
             # Create a temporary WAV file to save the recorded audio
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmpfile:
                 output_filename = tmpfile.name
                 # Write the audio data to the temporary WAV file
                 wav.write(output_filename, SAMPLE_RATE, audio_data)
             LOGGER.info("Wrote temporary WAV file: %s", output_filename)
-            
-            # Get the loaded Whisper model
-            model = _load_whisper_model()
-            if model is None:
-                return "Error: Whisper model failed to load."
-            # Transcribe the audio file using Whisper
-            result = model.transcribe(output_filename)
-            transcribed_text = result["text"]
-            LOGGER.info("Transcription complete (%s chars).", len(transcribed_text))
+            return output_filename
         else:
-            transcribed_text = "No speech detected."
             LOGGER.info("No speech detected after VAD/threshold checks.")
+            return None
 
+    except Exception as e:
+        LOGGER.exception("Error during audio capture.")
+        return None
+
+def run_transcribe(audio_file_path: str) -> str:
+    """
+    Performs transcription on the provided audio file path.
+    Returns the transcription result.
+    """
+    if not audio_file_path or not os.path.exists(audio_file_path):
+        return "Error: Invalid audio file path."
+
+    try:
+        # Get the loaded Whisper model
+        model = _load_whisper_model()
+        if model is None:
+            return "Error: Whisper model failed to load."
+            
+        # Transcribe the audio file using Whisper
+        result = model.transcribe(audio_file_path)
+        transcribed_text = result["text"]
+        LOGGER.info("Transcription complete (%s chars).", len(transcribed_text))
         return transcribed_text
     except Exception as e:
-        # Handle exceptions during transcription process
         LOGGER.exception("Error during transcription.")
+        return f"Error: {e}"
+
+def run_speech_to_text() -> str:
+    """
+    Listens to the user's speech, transcribes it using Whisper, and returns the text.
+    Debug output is controlled by MCP_LOG_LEVEL=DEBUG.
+    """
+    LOGGER.info("speech_to_text invoked.")
+    output_filename = None
+    transcribed_text = ""
+
+    try:
+        output_filename = capture_audio()
+        
+        if output_filename:
+            transcribed_text = run_transcribe(output_filename)
+        else:
+            transcribed_text = "No speech detected."
+        
+        return transcribed_text
+    except Exception as e:
+        LOGGER.exception("Error in speech_to_text pipeline.")
         return f"Error: {e}"
     finally:
         # Ensure the temporary audio file is removed
         if output_filename and os.path.exists(output_filename):
-            os.remove(output_filename)
-            LOGGER.info("Removed temporary WAV file: %s", output_filename)
+            try:
+                os.remove(output_filename)
+                LOGGER.info("Removed temporary WAV file: %s", output_filename)
+            except Exception:
+                LOGGER.exception("Failed to remove temporary file: %s", output_filename)
 
 #Noticed that Cursor sometimes doens't load the tool if there are no parameters.
 @mcp.tool()
