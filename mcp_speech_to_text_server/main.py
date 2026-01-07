@@ -8,8 +8,6 @@ import sys
 import tempfile
 import time
 import logging
-import io
-import contextlib
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -27,7 +25,6 @@ VAD_MODE = 3  # 0: very sensitive, 3: very aggressive
 FRAME_DURATION = 30  # ms
 SILENCE_TIMEOUT = 3.0  # seconds of silence to consider end of speech
 MIN_AUDIO_AMPLITUDE_THRESHOLD = 0.05 # Minimum amplitude to consider audio as speech
-DEBUG_MODE = False # Set to False to disable debug logging
 LOG_FILE = os.getenv("MCP_LOG_FILE", "mcp_speech_to_text.log")
 LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "INFO").upper()
 
@@ -40,10 +37,6 @@ def _configure_logging() -> logging.Logger:
     file_handler = logging.FileHandler(LOG_FILE)
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
-    if os.getenv("MCP_LOG_STDERR") == "1":
-        stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(formatter)
-        logger.addHandler(stream_handler)
     return logger
 
 LOGGER = _configure_logging()
@@ -67,7 +60,6 @@ def _load_whisper_model():
         return WHISPER_MODEL
     except Exception as e:
         LOGGER.exception("Error loading Whisper model.")
-        print(f"Error loading Whisper model: {e}", file=sys.stderr)
         return None
 
 # Create the FastMCP server instance for the "speech" service
@@ -195,8 +187,7 @@ def record_audio_vad() -> Optional["np.ndarray"]:
         This prevents buffering large segments of silence when speech is not present.
         """
         nonlocal silence_counter, speech_started
-        if DEBUG_MODE:
-            print("Callback triggered.")
+        LOGGER.debug("Callback triggered.")
         
         # Convert incoming float32 audio data to 16-bit PCM bytes, required by webrtcvad
         pcm_data = (indata[:, 0] * 32768).astype(np.int16).tobytes()
@@ -204,13 +195,19 @@ def record_audio_vad() -> Optional["np.ndarray"]:
         # Check if the current frame contains speech
         is_speech = vad.is_speech(pcm_data, SAMPLE_RATE)
         
-        if DEBUG_MODE:
-            print(f"Is speech: {is_speech}, Silence counter: {silence_counter}, Speech started: {speech_started}, Max Amplitude: {np.max(np.abs(indata)):.4f}")
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                "Is speech: %s, Silence counter: %s, Speech started: %s, Max amplitude: %.4f",
+                is_speech,
+                silence_counter,
+                speech_started,
+                np.max(np.abs(indata)),
+            )
         
         if is_speech:
             # If speech is detected, reset silence counter and add the speech frame to buffer
-            if not speech_started and DEBUG_MODE:
-                print("Speech started!")
+            if not speech_started:
+                LOGGER.debug("Speech started.")
             audio_buffer.append(indata.copy()) # Append actual speech frame
             silence_counter = 0 # Reset silence counter as speech is detected
             speech_started = True
@@ -225,53 +222,41 @@ def record_audio_vad() -> Optional["np.ndarray"]:
     LOGGER.info("Starting microphone stream for VAD recording.")
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype='float32', blocksize=frame_length, callback=callback):
-            if DEBUG_MODE:
-                print("Listening for speech...")
+            LOGGER.debug("Listening for speech.")
             
             # Keep the stream open until silence limit is reached after speech has started
             # or until speech is detected for the first time.
             while True:
                 sd.sleep(FRAME_DURATION) # Sleep for the duration of one frame
                 if speech_started and silence_counter >= silence_limit:
-                    if DEBUG_MODE:
-                        print("Silence limit reached, ending recording.")
+                    LOGGER.debug("Silence limit reached, ending recording.")
                     break
                 # If speech hasn't started, and we're not accumulating silence, just keep sleeping
                 # The loop will break only when speech_started is true AND silence_counter hits the limit.
     except Exception as e:
         LOGGER.exception("Error during audio recording.")
-        print(f"Error during audio recording: {e}", file=sys.stderr)
         return np.zeros((1, CHANNELS), dtype=np.float32) # Return empty array on error
     finally:
         LOGGER.info("Stopped microphone stream for VAD recording.")
 
     # Concatenate all recorded audio frames if any were captured
     if audio_buffer:
-        if DEBUG_MODE:
-            print(f"Recorded audio buffer length: {len(audio_buffer)}")
+        LOGGER.debug("Recorded audio buffer length: %s", len(audio_buffer))
         return np.concatenate(audio_buffer, axis=0)
     else:
-        if DEBUG_MODE:
-            print("No audio recorded.")
+        LOGGER.debug("No audio recorded.")
         return None # Changed from np.zeros to None
 
 def run_speech_to_text() -> str:
     """
     Listens to the user's speech, transcribes it using Whisper, and returns the text.
-    Includes extensive debugging output if DEBUG_MODE is True.
+    Debug output is controlled by MCP_LOG_LEVEL=DEBUG.
     """
     import numpy as np
     import scipy.io.wavfile as wav
     LOGGER.info("speech_to_text invoked.")
     output_filename = None
     transcribed_text = ""
-    debug_log = ""
-
-    # Redirect stdout to capture debug logs if DEBUG_MODE is True
-    old_stdout = sys.stdout
-    redirected_output = io.StringIO()
-    if DEBUG_MODE:
-        sys.stdout = redirected_output
 
     try:
         # Record audio using VAD
@@ -302,25 +287,11 @@ def run_speech_to_text() -> str:
             transcribed_text = "No speech detected."
             LOGGER.info("No speech detected after VAD/threshold checks.")
 
-        if DEBUG_MODE:
-            # Restore original stdout and include captured debug log in the response
-            sys.stdout = old_stdout
-            debug_log = redirected_output.getvalue()
-            return f"Transcription: {transcribed_text}\nDebug Log:\n{debug_log}"
-        else:
-            # Return only the transcription if debug mode is off
-            return transcribed_text
+        return transcribed_text
     except Exception as e:
         # Handle exceptions during transcription process
         LOGGER.exception("Error during transcription.")
-        if DEBUG_MODE:
-            # Restore original stdout on error and include debug log
-            sys.stdout = old_stdout
-            debug_log = redirected_output.getvalue()
-            return f"Error: {e}\nDebug Log:\n{debug_log}"
-        else:
-            # Return only the error message if debug mode is off
-            return f"Error: {e}"
+        return f"Error: {e}"
     finally:
         # Ensure the temporary audio file is removed
         if output_filename and os.path.exists(output_filename):
