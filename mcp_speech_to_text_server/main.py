@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 import logging
+import base64
+import binascii
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -335,14 +337,43 @@ def run_speech_to_text() -> str:
             except Exception:
                 LOGGER.exception("Failed to remove temporary file: %s", output_filename)
 
-#Noticed that Cursor sometimes doens't load the tool if there are no parameters.
+#Noticed that Cursor sometimes doesn't load the tool if there are no parameters.
 @mcp.tool()
 def speech_to_text(_: str = "") -> str:
     """
-    MCP tool wrapper for speech-to-text.
-    `_` is a placeholder to satisfy tool schema.
+    MCP tool for microphone speech-to-text. Use this to listen to the user's speech
+    and get the transcription.
+
+    Input schema:
+    - _ (optional): placeholder string, ignored
+
+    Example:
+    {
+      "_": ""
+    }
     """
     return run_speech_to_text()
+
+@mcp.tool()
+def transcribe_audio_file(audio_path: str) -> str:
+    """
+    MCP tool for transcribing an audio file from a local file path.
+
+    Input schema:
+    - audio_path (required): absolute or workspace-relative path to an audio file
+
+    Example:
+    {
+      "audio_path": "/Users/priya/Documents/audiotools/example.wav"
+    }
+    """
+    if not audio_path:
+        LOGGER.warning("Missing required field 'audio_path' in transcribe_audio_path.")
+        return "Error: Missing required field 'audio_path'."
+    if not os.path.exists(audio_path):
+        LOGGER.warning("Audio path does not exist: %s", audio_path)
+        return "Error: Audio file not found."
+    return run_transcribe(audio_path)
 
 
 async def _run_mcp_stdio():
